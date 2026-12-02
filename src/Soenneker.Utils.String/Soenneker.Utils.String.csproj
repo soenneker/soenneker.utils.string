@@ -44,9 +44,9 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Extensions.Enumerable" Version="11.0.709" />
-        <PackageReference Include="Soenneker.Extensions.NameValueCollection" Version="11.0.905" />
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2816" />
+        <PackageReference Include="Soenneker.Extensions.Enumerable" Version="11.0.710" />
+        <PackageReference Include="Soenneker.Extensions.NameValueCollection" Version="11.0.906" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2818" />
 <PackageReference Include="Soenneker.Utils.RegexCollection" Version="11.0.114" />
     </ItemGroup>
 </Project>
