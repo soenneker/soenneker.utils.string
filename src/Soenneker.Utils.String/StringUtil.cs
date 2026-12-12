@@ -6,6 +6,7 @@ using System.Collections.Specialized;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Contracts;
 using System.Reflection;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -34,59 +35,50 @@ public sealed class StringUtil : IStringUtil
         if (keys.IsNullOrEmpty())
             return string.Empty;
 
-        var validCount = 0;
-        var totalChars = 0;
-
-        for (var i = 0; i < keys.Length; i++)
+        string? first = null;
+        int length = 0;
+        foreach (string? key in keys)
         {
-            string? key = keys[i];
-
-            if (key.HasContent())
-            {
-                validCount++;
-                totalChars += key.Length;
-            }
-        }
-
-        if (validCount == 0)
-            return string.Empty;
-
-        int capacity = totalChars + (validCount - 1);
-
-        using var sb = new PooledStringBuilder(capacity);
-
-        var first = true;
-
-        for (var i = 0; i < keys.Length; i++)
-        {
-            string? key = keys[i];
-
-            if (key.IsNullOrEmpty())
+            if (string.IsNullOrEmpty(key))
                 continue;
 
-            if (!first)
-                sb.Append(':');
-            else
-                first = false;
-
-            sb.Append(key);
+            length = checked(length + key.Length + (first is null ? 0 : 1));
+            first ??= key;
         }
 
-        return sb.ToString();
+        if (first is null)
+            return string.Empty;
+        if (length == first.Length)
+            return first;
+
+        return string.Create(length, keys, static (destination, parts) =>
+        {
+            int offset = 0;
+            foreach (string? part in parts)
+            {
+                if (string.IsNullOrEmpty(part))
+                    continue;
+
+                if (offset != 0)
+                    destination[offset++] = ':';
+                part.AsSpan().CopyTo(destination[offset..]);
+                offset += part.Length;
+            }
+        });
     }
 
     /// <summary>
     /// Retrieves the value of a query parameter from the specified URL.
     /// </summary>
-    /// <returns>The the value of a query parameter from the specified URL.</returns>
+    /// <returns>The first matching decoded value, or null when the parameter is absent.</returns>
     [Pure]
     public static string? GetQueryParameter(string? url, string? name)
     {
         if (url.IsNullOrEmpty() || name.IsNullOrEmpty())
             return null;
 
-        int queryStartIndex = url.IndexOf('?');
-        if ((uint)queryStartIndex >= (uint)(url.Length - 1)) // -1 or last char
+        int queryStartIndex = url.AsSpan().IndexOfAny('?', '#');
+        if (queryStartIndex < 0 || url[queryStartIndex] != '?')
             return null;
 
         ReadOnlySpan<char> query = url.AsSpan(queryStartIndex + 1);
@@ -129,7 +121,7 @@ public sealed class StringUtil : IStringUtil
     /// <summary>
     /// Retrieves the query parameters from the specified URL.
     /// </summary>
-    /// <returns>The the query parameters from the specified URL.</returns>
+    /// <returns>The decoded parameters, or null when the URL has no query parameters.</returns>
     [Pure]
     public static Dictionary<string, string>? GetQueryParameters(string? url)
     {
@@ -146,15 +138,7 @@ public sealed class StringUtil : IStringUtil
 
         ReadOnlySpan<char> span = query.AsSpan(1); // skip '?'
 
-        // Estimate count by '&' to reduce resizes.
-        var estimated = 1;
-        ref char r0 = ref MemoryMarshal.GetReference(span);
-        for (var i = 0; i < span.Length; i++)
-        {
-            if (Unsafe.Add(ref r0, i) == '&')
-                estimated++;
-        }
-
+        int estimated = Math.Min(256, span.Count('&') + 1);
         var result = new Dictionary<string, string>(estimated, StringComparer.Ordinal);
 
         while (!span.IsEmpty)
@@ -233,29 +217,31 @@ public sealed class StringUtil : IStringUtil
 
         NameValueCollection queryParameters = HttpUtility.ParseQueryString(queryString);
 
-        var model = new T();
+        // Use one box for the lifetime of a struct model so setters update the same instance.
+        object model = new T()!;
 
         Dictionary<string, PropertyInfo> properties = QueryStringPropertyMap<T>.Value;
 
-        // NameValueCollection.Keys is ICollection, enumerator alloc can happen.
-        // This is still OK relative to reflection, but we can minimize other costs.
-        foreach (string? key in queryParameters.AllKeys)
+        for (int i = 0; i < queryParameters.Count; i++)
         {
-            if (string.IsNullOrEmpty(key))
+            string? key = queryParameters.GetKey(i);
+            if (key is null || !properties.TryGetValue(key, out PropertyInfo? property))
                 continue;
 
-            if (!properties.TryGetValue(key, out PropertyInfo? property) || !property.CanWrite)
-                continue;
-
-            string? value = queryParameters[key];
+            string? value = queryParameters.Get(i);
             if (value is null)
                 continue;
 
-            object convertedValue = Convert.ChangeType(value, property.PropertyType);
-            property.SetValue(model, convertedValue);
+            Type? underlying = Nullable.GetUnderlyingType(property.PropertyType);
+            Type type = underlying ?? property.PropertyType;
+            object? converted = underlying is not null && value.Length == 0 ? null :
+                type == typeof(Guid) ? Guid.Parse(value) :
+                type.IsEnum ? Enum.Parse(type, value, ignoreCase: true) :
+                Convert.ChangeType(value, type, CultureInfo.InvariantCulture);
+            property.SetValue(model, converted);
         }
 
-        return model;
+        return (T)model;
     }
 
     public string? GetDomainFromEmail(string address)
@@ -397,7 +383,7 @@ public sealed class StringUtil : IStringUtil
 
         // Convert.FromBase64String allocates a new byte[] every time.
         // Use ArrayPool + TryFromBase64String to reduce GC pressure.
-        int maxLen = base64.Length * 3 / 4 + 3;
+        int maxLen = (base64.Length / 4 + 1) * 3;
         byte[] rented = ArrayPool<byte>.Shared.Rent(maxLen);
 
         try
@@ -405,8 +391,6 @@ public sealed class StringUtil : IStringUtil
             if (!Convert.TryFromBase64String(base64, rented, out int bytesWritten))
                 throw new FormatException("The Base64 string is not in a valid format.");
 
-            // If your JsonUtil has a ReadOnlySpan<byte> overload, prefer it.
-            // Otherwise, we must copy to an exact array (costly). Assuming yours can take byte[].
             return JsonUtil.Deserialize<T>(new ReadOnlySpan<byte>(rented, 0, bytesWritten), typeInfo);
         }
         finally
@@ -418,26 +402,10 @@ public sealed class StringUtil : IStringUtil
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool QueryNameMatches(ReadOnlySpan<char> key, string name) =>
-        key.SequenceEqual(name) || key.ContainsAny('%', '+') &&
-        string.Equals(DecodeQueryComponentIfNeeded(key), name, StringComparison.Ordinal);
+        key.ContainsAny('%', '+')
+            ? string.Equals(DecodeQueryComponentIfNeeded(key), name, StringComparison.Ordinal)
+            : key.SequenceEqual(name);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static string DecodeQueryComponentIfNeeded(ReadOnlySpan<char> component)
-    {
-        if (component.IsEmpty)
-            return string.Empty;
-
-        // Most query strings are already plain ASCII without escapes.
-        // Only decode if we see '%' (percent-encoding) or '+' (commonly used for space in x-www-form-urlencoded).
-        ref char r0 = ref MemoryMarshal.GetReference(component);
-        for (var i = 0; i < component.Length; i++)
-        {
-            char c = Unsafe.Add(ref r0, i);
-            if (c is '%' or '+')
-                return HttpUtility.UrlDecode(component.ToString()) ?? string.Empty;
-        }
-
-        // No decoding needed -> single allocation for the string itself.
-        return component.ToString();
-    }
+    private static string DecodeQueryComponentIfNeeded(ReadOnlySpan<char> component) =>
+        component.ContainsAny('%', '+') ? HttpUtility.UrlDecode(component.ToString()) ?? string.Empty : component.ToString();
 }

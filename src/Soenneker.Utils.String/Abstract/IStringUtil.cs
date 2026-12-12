@@ -20,7 +20,7 @@ public interface IStringUtil
     /// <summary>
     /// Parses a query string into an instance of the specified model type.
     /// </summary>
-    /// <remarks>Uses caching on the properties of the type for speed.</remarks>
+    /// <remarks>Binds public setters using invariant culture. Empty nullable values become null.</remarks>
     /// <typeparam name="T">The type of the model to populate with the query string parameters.</typeparam>
     /// <param name="queryString">The query string to parse.</param>
     /// <returns>An instance of the specified model type populated with the query string parameters.</returns>

@@ -13,7 +13,7 @@ internal static class QueryStringPropertyMap<[DynamicallyAccessedMembers(Dynamic
     {
         var result = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
         foreach (PropertyInfo property in typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance))
-            if (property.GetIndexParameters().Length == 0)
+            if (property.SetMethod?.IsPublic == true && property.GetIndexParameters().Length == 0)
                 result[property.Name] = property;
         return result;
     }

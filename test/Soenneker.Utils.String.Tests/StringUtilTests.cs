@@ -20,6 +20,43 @@ public class StringUtilTests : HostedUnitTest
     }
 
     [Test]
+    public void Combined_id_reuses_single_nonempty_key()
+    {
+        string key = Guid.NewGuid().ToString();
+        StringUtil.ToCombinedId(null, key, "").Should().BeSameAs(key);
+        StringUtil.ToCombinedId("one", null, "", "two", "three").Should().Be("one:two:three");
+    }
+
+    [Test]
+    public void Query_names_are_decoded_and_fragments_are_ignored()
+    {
+        StringUtil.GetQueryParameter("page#anchor?key=value", "key").Should().BeNull();
+        StringUtil.GetQueryParameter("page?a+b=first&a%2Bb=second", "a+b").Should().Be("second");
+        StringUtil.GetQueryParameter("page?a%20b=first", "a%20b").Should().BeNull();
+    }
+
+    [Test]
+    public void Struct_query_binding_uses_public_setters_and_invariant_values()
+    {
+        var previous = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("fr-FR");
+            Guid id = Guid.NewGuid();
+            var model = _util.ParseQueryString<QueryValues>($"Amount=12.5&Count=&Day=monday&Id={id}&InternalValue=oops");
+            model.Amount.Should().Be(12.5m);
+            model.Count.Should().BeNull();
+            model.Day.Should().Be(DayOfWeek.Monday);
+            model.Id.Should().Be(id);
+            model.InternalValue.Should().BeNull();
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    [Test]
     public void ToCombinedId_with_null_should_return_expected()
     {
         string result = StringUtil.ToCombinedId();
