@@ -13,7 +13,6 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Web;
 using Microsoft.Extensions.Logging;
-using Soenneker.Extensions.Enumerable;
 using Soenneker.Extensions.NameValueCollection;
 using Soenneker.Extensions.String;
 using Soenneker.Utils.Json;
@@ -30,9 +29,13 @@ public sealed class StringUtil : IStringUtil
     /// </summary>
     /// <returns>An empty string if all of the keys are null or empty.</returns>
     [Pure]
-    public static string ToCombinedId(params string?[] keys)
+    public static string ToCombinedId(params string?[] keys) => ToCombinedId(keys.AsSpan());
+
+    /// <summary>Joins nonempty keys with a colon.</summary>
+    [Pure]
+    public static string ToCombinedId(params ReadOnlySpan<string?> keys)
     {
-        if (keys.IsNullOrEmpty())
+        if (keys.IsEmpty)
             return string.Empty;
 
         string? first = null;
@@ -287,85 +290,44 @@ public sealed class StringUtil : IStringUtil
     /// <returns>Similar to logging strings: <code>logger.log("{variable} is a prime number", 2);</code> "2 is a prime number".</returns>
     [Pure]
     [return: NotNullIfNotNull("str")]
-    public static string? BuildStringFromTemplate(string? str, params object?[]? values)
+    public static string? BuildStringFromTemplate(string? str, params object?[]? values) =>
+        BuildStringFromTemplate(str, new ReadOnlySpan<object?>(values));
+
+    /// <summary>Replaces placeholders in order, skipping null values and preserving unmatched placeholders.</summary>
+    [Pure]
+    [return: NotNullIfNotNull("str")]
+    public static string? BuildStringFromTemplate(string? str, params ReadOnlySpan<object?> values)
     {
-        if (str is null)
-            return null;
-
-        if (values.IsNullOrEmpty())
+        if (str is null || values.IsEmpty)
             return str;
 
-        // Single-pass builder; avoids repeated Remove/Insert allocations.
-        ReadOnlySpan<char> input = str.AsSpan();
-
-        var valueIndex = 0;
-        var pos = 0;
-
-        // Quick scan: if no '{', return original
-        if (input.IndexOf('{') < 0)
+        ReadOnlySpan<char> remaining = str;
+        int open = remaining.IndexOf('{');
+        if (open < 0)
             return str;
 
-        using var sb = new PooledStringBuilder(str.Length + 16);
-
-        while (pos < input.Length)
+        using var sb = new PooledStringBuilder(stackalloc char[256]);
+        foreach (object? value in values)
         {
-            int open = input.Slice(pos)
-                            .IndexOf('{');
-            if (open < 0)
-            {
-                sb.Append(input.Slice(pos));
-                break;
-            }
+            if (value is null)
+                continue;
 
-            open += pos;
-
-            int close = input.Slice(open + 1)
-                             .IndexOf('}');
+            int close = remaining[(open + 1)..].IndexOf('}');
             if (close < 0)
-            {
-                // no closing brace; append rest
-                sb.Append(input.Slice(pos));
                 break;
-            }
 
-            close += open + 1;
-
-            // append text before '{'
-            sb.Append(input.Slice(pos, open - pos));
-
-            // placeholder token includes braces: {token}
-            ReadOnlySpan<char> placeholder = input.Slice(open, close - open + 1);
-
-            if ((uint)valueIndex < (uint)values.Length)
-            {
-                object? obj = null;
-
-                while ((uint)valueIndex < (uint)values.Length)
-                {
-                    obj = values[valueIndex++];
-                    if (obj is not null)
-                        break;
-                }
-
-                if (obj is not null)
-                {
-                    sb.Append(obj.ToString());
-                }
-                else
-                {
-                    // no remaining non-null values
-                    sb.Append(placeholder);
-                }
-            }
-            else
-            {
-                // Not enough values -> keep placeholder (matches your remarks)
-                sb.Append(placeholder);
-            }
-
-            pos = close + 1;
+            sb.Append(remaining[..open]);
+            sb.Append(value.ToString());
+            remaining = remaining[(open + close + 2)..];
+            open = remaining.IndexOf('{');
+            if (open < 0)
+                break;
         }
 
+        if (remaining.Length == str.Length)
+            return str;
+
+        sb.Append(remaining);
         return sb.ToString();
     }
 
@@ -384,19 +346,21 @@ public sealed class StringUtil : IStringUtil
         // Convert.FromBase64String allocates a new byte[] every time.
         // Use ArrayPool + TryFromBase64String to reduce GC pressure.
         int maxLen = (base64.Length / 4 + 1) * 3;
-        byte[] rented = ArrayPool<byte>.Shared.Rent(maxLen);
+        byte[]? rented = null;
+        Span<byte> buffer = maxLen <= 1024 ? stackalloc byte[maxLen] : (rented = ArrayPool<byte>.Shared.Rent(maxLen)).AsSpan(0, maxLen);
 
         try
         {
-            if (!Convert.TryFromBase64String(base64, rented, out int bytesWritten))
+            if (!Convert.TryFromBase64String(base64, buffer, out int bytesWritten))
                 throw new FormatException("The Base64 string is not in a valid format.");
 
-            return JsonUtil.Deserialize<T>(new ReadOnlySpan<byte>(rented, 0, bytesWritten), typeInfo);
+            return JsonUtil.Deserialize<T>(buffer[..bytesWritten], typeInfo);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(rented.AsSpan(0, maxLen));
-            ArrayPool<byte>.Shared.Return(rented);
+            CryptographicOperations.ZeroMemory(buffer);
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
