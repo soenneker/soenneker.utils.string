@@ -198,13 +198,7 @@ public sealed class StringUtil : IStringUtil
 
             Dictionary<string, string> dict = queryParameters.ToDictionary();
 
-            string? json = JsonUtil.Serialize(dict, LibraryJsonContext.Get<Dictionary<string, string>>());
-            if (json is null)
-            {
-                logger?.LogError("Error serializing query parameters");
-                return default;
-            }
-
+            byte[] json = JsonUtil.SerializeToUtf8Bytes(dict, LibraryJsonContext.Get<Dictionary<string, string>>());
             return JsonUtil.Deserialize<T>(json, typeInfo);
         }
         catch (Exception e)
