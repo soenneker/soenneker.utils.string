@@ -2,7 +2,7 @@
 
 public class QueryDto
 {
-    public string Param1 { get; set; } = default!;
+    public string Param1 { get; set; }
 
     public int Param2 { get; set; }
 
