@@ -12,11 +12,29 @@ namespace Soenneker.Utils.String.Tests;
 [ClassDataSource<Host>(Shared = SharedType.PerTestSession)]
 public class StringUtilTests : HostedUnitTest
 {
+    [Test]
+    public void Query_parameters_decode_spaces_and_escaped_plus_signs()
+    {
+        var result = StringUtil.GetQueryParameters("https://example.com/?a+b=c+d&k=a+%2Bb&a+b=later");
+        result!["a b"].Should().Be("c d");
+        result["k"].Should().Be("a +b");
+        StringUtil.GetQueryParameters("https://example.com/").Should().BeNull();
+    }
+
     private readonly IStringUtil _util;
 
     public StringUtilTests(Host host) : base(host)
     {
         _util = Resolve<IStringUtil>(true);
+    }
+
+    [Test]
+    public void Template_formats_numbers_and_guids_like_ToString()
+    {
+        Guid id = Guid.NewGuid();
+        const decimal amount = -1234.567m;
+        StringUtil.BuildStringFromTemplate("{id} {amount} {min} {max}", id, amount, long.MinValue, ulong.MaxValue)
+                  .Should().Be($"{id} {amount} {long.MinValue} {ulong.MaxValue}");
     }
 
     [Test]

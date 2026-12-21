@@ -131,8 +131,7 @@ public sealed class StringUtil : IStringUtil
         if (url.IsNullOrEmpty())
             return null;
 
-        // Avoid exception cost
-        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        if (!url.Contains('?') || !Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
             return null;
 
         string query = uri.Query;
@@ -301,6 +300,7 @@ public sealed class StringUtil : IStringUtil
             return str;
 
         using var sb = new PooledStringBuilder(stackalloc char[256]);
+        Span<char> formatted = stackalloc char[64];
         foreach (object? value in values)
         {
             if (value is null)
@@ -311,7 +311,11 @@ public sealed class StringUtil : IStringUtil
                 break;
 
             sb.Append(remaining[..open]);
-            sb.Append(value.ToString());
+            if (value is int or long or uint or ulong or decimal or Guid &&
+                ((ISpanFormattable)value).TryFormat(formatted, out int written, default, null))
+                sb.Append(formatted[..written]);
+            else
+                sb.Append(value.ToString());
             remaining = remaining[(open + close + 2)..];
             open = remaining.IndexOf('{');
             if (open < 0)
@@ -364,6 +368,15 @@ public sealed class StringUtil : IStringUtil
             ? string.Equals(DecodeQueryComponentIfNeeded(key), name, StringComparison.Ordinal)
             : key.SequenceEqual(name);
 
-    private static string DecodeQueryComponentIfNeeded(ReadOnlySpan<char> component) =>
-        component.ContainsAny('%', '+') ? HttpUtility.UrlDecode(component.ToString()) ?? string.Empty : component.ToString();
+    private static string DecodeQueryComponentIfNeeded(ReadOnlySpan<char> component)
+    {
+        int escape = component.IndexOfAny('%', '+');
+        if (escape < 0)
+            return component.ToString();
+
+        if (component[escape] == '+' && !component[(escape + 1)..].Contains('%') && System.Text.Ascii.IsValid(component))
+            return string.Create(component.Length, component, static (destination, source) => source.Replace(destination, '+', ' '));
+
+        return HttpUtility.UrlDecode(component.ToString()) ?? string.Empty;
+    }
 }
