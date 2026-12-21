@@ -13,6 +13,37 @@ namespace Soenneker.Utils.String.Tests;
 public class StringUtilTests : HostedUnitTest
 {
     [Test]
+    public void Query_binding_groups_repeated_keys_before_setting_properties()
+    {
+        var result = _util.ParseQueryString<QueryDto>("?Param1=&Param2=3&param1=a%2Cb&Param1=c+d&PARAM1=");
+        result.Param1.Should().Be(",a,b,c d,");
+        result.Param2.Should().Be(3);
+    }
+
+    [Test]
+    public void Query_binding_preserves_encoded_names_and_large_queries()
+    {
+        _util.ParseQueryString<QueryDto>("%50aram1=%u0041&Param1=%2B").Param1.Should().Be("A,+");
+        string query = string.Concat(Enumerable.Repeat("Param1=x&", 16)) + "Param1=last";
+        _util.ParseQueryString<QueryDto>(query).Param1.Should().Be(string.Concat(Enumerable.Repeat("x,", 16)) + "last");
+    }
+
+    [Test]
+    public void Query_lookup_matches_form_decoding_for_utf8_and_malformed_escapes()
+    {
+        foreach (string value in new[] { "%F0%9F%8C%90", "%C3%A9+%2B", "%ff", "%u0020", "%A", "%GG", "%00" })
+            StringUtil.GetQueryParameter("?k=" + value, "k").Should().Be(System.Web.HttpUtility.UrlDecode(value));
+    }
+
+    [Test]
+    public void Json_query_binding_skips_empty_values_and_merges_repeated_keys()
+    {
+        var result = StringUtil.ParseQueryStringUsingJson("?Param1=a+b&Param2=&param1=%2B", QueryTestContext.Default.QueryDto);
+        result!.Param1.Should().Be("a b,+");
+        result.Param2.Should().Be(0);
+    }
+
+    [Test]
     public void Query_parameters_decode_spaces_and_escaped_plus_signs()
     {
         var result = StringUtil.GetQueryParameters("https://example.com/?a+b=c+d&k=a+%2Bb&a+b=later");

@@ -191,11 +191,25 @@ public sealed class StringUtil : IStringUtil
     {
         try
         {
-            // This path is fundamentally allocation-heavy (NVC -> Dictionary -> JSON -> model).
-            // Keeping behavior, but tightened a bit.
-            NameValueCollection queryParameters = HttpUtility.ParseQueryString(queryString);
+            ArgumentNullException.ThrowIfNull(queryString);
+            Span<QueryPart> parts = stackalloc QueryPart[16];
+            int count = SplitSimpleQuery(queryString, parts);
+            Dictionary<string, string> dict;
+            if (count < 0)
+                dict = HttpUtility.ParseQueryString(queryString).ToDictionary();
+            else
+            {
+                dict = new Dictionary<string, string>(count, StringComparer.Ordinal);
+                foreach (ref readonly QueryPart part in parts[..count])
+                {
+                    if (part.IsDuplicate)
+                        continue;
 
-            Dictionary<string, string> dict = queryParameters.ToDictionary();
+                    string value = ReadQueryValue(queryString, parts, part);
+                    if (value.Length != 0)
+                        dict.Add(queryString[part.Start..part.EqualsIndex], value);
+                }
+            }
 
             byte[] json = JsonUtil.SerializeToUtf8Bytes(dict, LibraryJsonContext.Get<Dictionary<string, string>>());
             return JsonUtil.Deserialize<T>(json, typeInfo);
@@ -211,34 +225,122 @@ public sealed class StringUtil : IStringUtil
     {
         queryString.ThrowIfNullOrEmpty();
 
-        NameValueCollection queryParameters = HttpUtility.ParseQueryString(queryString);
+        Span<QueryPart> parts = stackalloc QueryPart[16];
+        int count = SplitSimpleQuery(queryString, parts);
+        NameValueCollection? parameters = count < 0 ? HttpUtility.ParseQueryString(queryString) : null;
 
         // Use one box for the lifetime of a struct model so setters update the same instance.
         object model = new T()!;
-
         Dictionary<string, PropertyInfo> properties = QueryStringPropertyMap<T>.Value;
-
-        for (int i = 0; i < queryParameters.Count; i++)
+        if (parameters is null)
         {
-            string? key = queryParameters.GetKey(i);
-            if (key is null || !properties.TryGetValue(key, out PropertyInfo? property))
-                continue;
-
-            string? value = queryParameters.Get(i);
-            if (value is null)
-                continue;
-
-            Type? underlying = Nullable.GetUnderlyingType(property.PropertyType);
-            Type type = underlying ?? property.PropertyType;
-            object? converted = underlying is not null && value.Length == 0 ? null :
-                type == typeof(Guid) ? Guid.Parse(value) :
-                type.IsEnum ? Enum.Parse(type, value, ignoreCase: true) :
-                Convert.ChangeType(value, type, CultureInfo.InvariantCulture);
-            property.SetValue(model, converted);
+            var lookup = properties.GetAlternateLookup<ReadOnlySpan<char>>();
+            foreach (ref readonly QueryPart part in parts[..count])
+            {
+                if (!part.IsDuplicate && lookup.TryGetValue(queryString.AsSpan(part.Start, part.EqualsIndex - part.Start), out PropertyInfo? property))
+                {
+                    ReadOnlySpan<char> raw = queryString.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1);
+                    if (part.Next < 0 && !raw.ContainsAny('%', '+') && System.Text.Ascii.IsValid(raw))
+                        SetQueryProperty(model, property, raw);
+                    else
+                        SetQueryProperty(model, property, ReadQueryValue(queryString, parts, part));
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                if (parameters.GetKey(i) is string key && properties.TryGetValue(key, out PropertyInfo? property) && parameters.Get(i) is string value)
+                    SetQueryProperty(model, property, value);
+            }
         }
 
         return (T)model;
     }
+
+    private static void SetQueryProperty(object model, PropertyInfo property, string value) =>
+        SetQueryProperty(model, property, value.AsSpan(), value);
+
+    private static void SetQueryProperty(object model, PropertyInfo property, ReadOnlySpan<char> value, string? decoded = null)
+    {
+        Type? underlying = Nullable.GetUnderlyingType(property.PropertyType);
+        Type type = underlying ?? property.PropertyType;
+        object? converted = underlying is not null && value.Length == 0 ? null :
+            type == typeof(string) ? decoded ?? value.ToString() :
+            type == typeof(int) ? int.Parse(value, CultureInfo.InvariantCulture) :
+            type == typeof(long) ? long.Parse(value, CultureInfo.InvariantCulture) :
+            type == typeof(decimal) ? decimal.Parse(value, CultureInfo.InvariantCulture) :
+            type == typeof(bool) ? bool.Parse(value) :
+            type == typeof(Guid) ? Guid.Parse(value) :
+            type.IsEnum ? Enum.Parse(type, value, ignoreCase: true) :
+            Convert.ChangeType(decoded ?? value.ToString(), type, CultureInfo.InvariantCulture);
+
+        property.SetValue(model, converted);
+    }
+
+    // Validate before running any setters. HttpUtility merges repeated names case-insensitively.
+    private static int SplitSimpleQuery(ReadOnlySpan<char> query, Span<QueryPart> parts)
+    {
+        int count = 0;
+        int start = query.StartsWith('?') ? 1 : 0;
+        while (start < query.Length)
+        {
+            if (count == parts.Length)
+                return -1;
+
+            int length = query[start..].IndexOf('&');
+            int end = length < 0 ? query.Length : start + length;
+            int keyLength = query[start..end].IndexOf('=');
+            if (keyLength <= 0)
+                return -1;
+
+            ReadOnlySpan<char> key = query.Slice(start, keyLength);
+            if (!System.Text.Ascii.IsValid(key) || key.ContainsAny('%', '+'))
+                return -1;
+
+            bool duplicate = false;
+            for (int i = count - 1; i >= 0; i--)
+            {
+                ref QueryPart previous = ref parts[i];
+                if (!key.Equals(query[previous.Start..previous.EqualsIndex], StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                previous.Next = count;
+                duplicate = true;
+                break;
+            }
+
+            parts[count++] = new QueryPart(start, start + keyLength, end, duplicate);
+            if (length < 0)
+                break;
+
+            start = end + 1;
+        }
+
+        return count;
+    }
+
+    private static string ReadQueryValue(string query, ReadOnlySpan<QueryPart> parts, QueryPart part)
+    {
+        string value = DecodeFormValue(query.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1));
+        if (part.Next < 0)
+            return value;
+
+        using var builder = new PooledStringBuilder(stackalloc char[128]);
+        builder.Append(value);
+        do
+        {
+            part = parts[part.Next];
+            builder.Append(',');
+            builder.Append(DecodeFormValue(query.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1)));
+        } while (part.Next >= 0);
+
+        return builder.ToString();
+    }
+
+    private static string DecodeFormValue(ReadOnlySpan<char> value) =>
+        System.Text.Ascii.IsValid(value) ? DecodeQueryComponentIfNeeded(value) : HttpUtility.UrlDecode(value.ToString());
 
     public string? GetDomainFromEmail(string address)
     {
@@ -377,6 +479,32 @@ public sealed class StringUtil : IStringUtil
         if (component[escape] == '+' && !component[(escape + 1)..].Contains('%') && System.Text.Ascii.IsValid(component))
             return string.Create(component.Length, component, static (destination, source) => source.Replace(destination, '+', ' '));
 
+        if (component.Length <= 256 && System.Text.Ascii.IsValid(component))
+            return DecodeAsciiFormComponent(component);
+
         return HttpUtility.UrlDecode(component.ToString()) ?? string.Empty;
+    }
+
+    private static string DecodeAsciiFormComponent(ReadOnlySpan<char> component)
+    {
+        Span<byte> bytes = stackalloc byte[component.Length];
+        int written = 0;
+        for (int i = 0; i < component.Length; i++)
+        {
+            char c = component[i];
+            if (c == '%')
+            {
+                // Preserve HttpUtility's handling of legacy %u escapes and malformed input.
+                if (component.Length - i < 3 || !Uri.IsHexDigit(component[i + 1]) || !Uri.IsHexDigit(component[i + 2]))
+                    return HttpUtility.UrlDecode(component.ToString());
+
+                bytes[written++] = (byte)((Uri.FromHex(component[i + 1]) << 4) | Uri.FromHex(component[i + 2]));
+                i += 2;
+            }
+            else
+                bytes[written++] = (byte)(c == '+' ? ' ' : c);
+        }
+
+        return System.Text.Encoding.UTF8.GetString(bytes[..written]);
     }
 }
