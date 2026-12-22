@@ -321,22 +321,79 @@ public sealed class StringUtil : IStringUtil
         return count;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static string ReadQueryValue(string query, ReadOnlySpan<QueryPart> parts, QueryPart part)
     {
-        string value = DecodeFormValue(query.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1));
+        ReadOnlySpan<char> value = query.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1);
         if (part.Next < 0)
-            return value;
+            return DecodeFormValue(value);
 
-        using var builder = new PooledStringBuilder(stackalloc char[128]);
-        builder.Append(value);
-        do
+        var builder = new PooledStringBuilder(stackalloc char[128]);
+        try
         {
-            part = parts[part.Next];
-            builder.Append(',');
-            builder.Append(DecodeFormValue(query.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1)));
-        } while (part.Next >= 0);
+            while (true)
+            {
+                AppendFormValue(ref builder, value);
+                if (part.Next < 0)
+                    return builder.ToString();
 
-        return builder.ToString();
+                builder.Append(',');
+                part = parts[part.Next];
+                value = query.AsSpan(part.EqualsIndex + 1, part.End - part.EqualsIndex - 1);
+            }
+        }
+        finally
+        {
+            builder.Dispose();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AppendFormValue(ref PooledStringBuilder builder, ReadOnlySpan<char> value)
+    {
+        if (!System.Text.Ascii.IsValid(value))
+        {
+            builder.Append(HttpUtility.UrlDecode(value.ToString()));
+            return;
+        }
+
+        int escape = value.IndexOfAny('%', '+');
+        if (escape < 0)
+            builder.Append(value);
+        else if (value[escape] == '+' && !value[(escape + 1)..].Contains('%'))
+            value.Replace(builder.AppendSpan(value.Length), '+', ' ');
+        else if (value.Length <= 65536)
+            AppendEscapedValue(ref builder, value);
+        else
+            builder.Append(HttpUtility.UrlDecode(value.ToString()));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AppendEscapedValue(ref PooledStringBuilder builder, ReadOnlySpan<char> value)
+    {
+        byte[]? rented = null;
+        Span<byte> bytes = value.Length <= 512 ? stackalloc byte[value.Length] : (rented = ArrayPool<byte>.Shared.Rent(value.Length));
+        int written = 0;
+        try
+        {
+            if (!TryDecodeFormBytes(value, bytes, out written))
+            {
+                builder.Append(HttpUtility.UrlDecode(value.ToString()));
+                return;
+            }
+
+            // UTF-8 decoding produces at most one UTF-16 code unit per input byte.
+            int chars = System.Text.Encoding.UTF8.GetChars(bytes[..written], builder.AppendSpan(written));
+            builder.Shrink(written - chars);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                CryptographicOperations.ZeroMemory(bytes[..written]);
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     private static string DecodeFormValue(ReadOnlySpan<char> value) =>
@@ -401,6 +458,9 @@ public sealed class StringUtil : IStringUtil
         if (open < 0)
             return str;
 
+        if (values.Length == 1)
+            return ReplaceSingle(str, open, values[0]);
+
         using var sb = new PooledStringBuilder(stackalloc char[256]);
         Span<char> formatted = stackalloc char[64];
         foreach (object? value in values)
@@ -413,11 +473,7 @@ public sealed class StringUtil : IStringUtil
                 break;
 
             sb.Append(remaining[..open]);
-            if (value is int or long or uint or ulong or decimal or Guid &&
-                ((ISpanFormattable)value).TryFormat(formatted, out int written, default, null))
-                sb.Append(formatted[..written]);
-            else
-                sb.Append(value.ToString());
+            sb.Append(FormatTemplateValue(value, formatted));
             remaining = remaining[(open + close + 2)..];
             open = remaining.IndexOf('{');
             if (open < 0)
@@ -430,6 +486,27 @@ public sealed class StringUtil : IStringUtil
         sb.Append(remaining);
         return sb.ToString();
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static string ReplaceSingle(string template, int open, object? value)
+    {
+        if (value is null)
+            return template;
+
+        int close = template.AsSpan(open + 1).IndexOf('}');
+        if (close < 0)
+            return template;
+
+        Span<char> formatted = stackalloc char[64];
+        return string.Concat(template.AsSpan(0, open), FormatTemplateValue(value, formatted), template.AsSpan(open + close + 2));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ReadOnlySpan<char> FormatTemplateValue(object value, Span<char> formatted) =>
+        value is int or long or uint or ulong or decimal or Guid &&
+        ((ISpanFormattable)value).TryFormat(formatted, out int written, default, null)
+            ? formatted[..written]
+            : value.ToString().AsSpan();
 
     /// <summary>
     /// Decodes Base64-encoded JSON and deserializes it to the requested type.

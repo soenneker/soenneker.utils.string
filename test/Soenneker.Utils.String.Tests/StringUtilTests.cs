@@ -13,6 +13,19 @@ namespace Soenneker.Utils.String.Tests;
 public class StringUtilTests : HostedUnitTest
 {
     [Test]
+    public void Repeated_values_match_form_decoding_across_buffer_boundaries()
+    {
+        foreach (int length in new[] { 0, 127, 512, 513, 65536, 65537 })
+        {
+            string value = new string('a', length);
+            string query = $"Param1={value}%C3%A9&param1=%F0%9F%8C%90&PARAM1=x+y&Param1=%u0041&Param1=%ff&Param1=&Param1=%GG";
+            string? expected = System.Web.HttpUtility.ParseQueryString(query)["Param1"];
+            _util.ParseQueryString<QueryDto>(query).Param1.Should().Be(expected);
+            StringUtil.ParseQueryStringUsingJson(query, QueryTestContext.Default.QueryDto)!.Param1.Should().Be(expected);
+        }
+    }
+
+    [Test]
     public void Query_binding_groups_repeated_keys_before_setting_properties()
     {
         var result = _util.ParseQueryString<QueryDto>("?Param1=&Param2=3&param1=a%2Cb&Param1=c+d&PARAM1=");
