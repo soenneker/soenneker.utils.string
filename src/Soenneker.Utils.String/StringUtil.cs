@@ -466,9 +466,65 @@ public sealed class StringUtil : IStringUtil
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool QueryNameMatches(ReadOnlySpan<char> key, string name) =>
-        key.ContainsAny('%', '+')
-            ? string.Equals(DecodeQueryComponentIfNeeded(key), name, StringComparison.Ordinal)
-            : key.SequenceEqual(name);
+        key.ContainsAny('%', '+') ? EscapedNameMatches(key, name) : key.SequenceEqual(name);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool EscapedNameMatches(ReadOnlySpan<char> key, string name)
+    {
+        if (key.Length > 256 || !System.Text.Ascii.IsValid(key))
+            return string.Equals(DecodeQueryComponentIfNeeded(key), name, StringComparison.Ordinal);
+
+        Span<byte> bytes = stackalloc byte[256];
+        if (!TryDecodeFormBytes(key, bytes, out int written))
+            return string.Equals(HttpUtility.UrlDecode(key.ToString()), name, StringComparison.Ordinal);
+
+        if (written < name.Length)
+            return false;
+
+        if (System.Text.Ascii.IsValid(bytes[..written]))
+            return System.Text.Ascii.Equals(bytes[..written], name);
+
+        Span<char> chars = stackalloc char[256];
+        int length = System.Text.Encoding.UTF8.GetChars(bytes[..written], chars);
+        return chars[..length].SequenceEqual(name);
+    }
+
+    private static int HexValue(char c)
+    {
+        int digit = c - '0';
+        if ((uint)digit <= 9)
+            return digit;
+
+        int letter = (c | 0x20) - 'a';
+        return (uint)letter <= 5 ? letter + 10 : -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool TryDecodeFormBytes(ReadOnlySpan<char> component, Span<byte> bytes, out int written)
+    {
+        written = 0;
+        for (int i = 0; i < component.Length; i++)
+        {
+            char c = component[i];
+            if (c != '%')
+            {
+                bytes[written++] = (byte)(c == '+' ? ' ' : c);
+                continue;
+            }
+
+            if (component.Length - i < 3)
+                return false;
+
+            int high = HexValue(component[++i]);
+            int low = HexValue(component[++i]);
+            if ((high | low) < 0)
+                return false;
+
+            bytes[written++] = (byte)((high << 4) | low);
+        }
+
+        return true;
+    }
 
     private static string DecodeQueryComponentIfNeeded(ReadOnlySpan<char> component)
     {
@@ -479,32 +535,31 @@ public sealed class StringUtil : IStringUtil
         if (component[escape] == '+' && !component[(escape + 1)..].Contains('%') && System.Text.Ascii.IsValid(component))
             return string.Create(component.Length, component, static (destination, source) => source.Replace(destination, '+', ' '));
 
-        if (component.Length <= 256 && System.Text.Ascii.IsValid(component))
+        if (component.Length <= 65536 && System.Text.Ascii.IsValid(component))
             return DecodeAsciiFormComponent(component);
 
         return HttpUtility.UrlDecode(component.ToString()) ?? string.Empty;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static string DecodeAsciiFormComponent(ReadOnlySpan<char> component)
     {
-        Span<byte> bytes = stackalloc byte[component.Length];
+        byte[]? rented = null;
+        Span<byte> bytes = component.Length <= 512 ? stackalloc byte[component.Length] : (rented = ArrayPool<byte>.Shared.Rent(component.Length));
         int written = 0;
-        for (int i = 0; i < component.Length; i++)
+        try
         {
-            char c = component[i];
-            if (c == '%')
-            {
-                // Preserve HttpUtility's handling of legacy %u escapes and malformed input.
-                if (component.Length - i < 3 || !Uri.IsHexDigit(component[i + 1]) || !Uri.IsHexDigit(component[i + 2]))
-                    return HttpUtility.UrlDecode(component.ToString());
-
-                bytes[written++] = (byte)((Uri.FromHex(component[i + 1]) << 4) | Uri.FromHex(component[i + 2]));
-                i += 2;
-            }
-            else
-                bytes[written++] = (byte)(c == '+' ? ' ' : c);
+            return TryDecodeFormBytes(component, bytes, out written)
+                ? System.Text.Encoding.UTF8.GetString(bytes[..written])
+                : HttpUtility.UrlDecode(component.ToString());
         }
-
-        return System.Text.Encoding.UTF8.GetString(bytes[..written]);
+        finally
+        {
+            if (rented is not null)
+            {
+                CryptographicOperations.ZeroMemory(bytes[..written]);
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 }

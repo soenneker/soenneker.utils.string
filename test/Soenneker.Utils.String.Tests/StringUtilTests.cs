@@ -318,4 +318,17 @@ public class StringUtilTests : HostedUnitTest
         // Assert
         act.Should().Throw<FormatException>();
     }
+
+    [Test]
+    public void Query_lookup_matches_escaped_names_and_long_values()
+    {
+        string value = string.Concat(Enumerable.Repeat("a+%2B%C3%A9", 128));
+        foreach (string key in new[] { "my+key", "my%20key", "%2B", "%u0041", "%C3%A9", "%GG", "%ff" })
+        {
+            string name = System.Web.HttpUtility.UrlDecode(key);
+            string url = $"?{key}={value}&other=x";
+            StringUtil.GetQueryParameter(url, name).Should().Be(System.Web.HttpUtility.UrlDecode(value));
+            StringUtil.GetQueryParameter(url, name + "!").Should().BeNull();
+        }
+    }
 }
